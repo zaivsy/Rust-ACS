@@ -327,6 +327,29 @@ pub fn get_unsupported_subtrees(db: &Db, device_id: &str) -> std::collections::H
 
 const WLAN_TR098_ROOT: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
 
+fn zaiv_wlan_pilot(device_id: &str) -> bool {
+    std::env::var("ZAIV_WLAN_PILOT_DEVICE")
+        .ok().as_deref() == Some(device_id)
+}
+
+fn zaiv_queue_wlan_reads(
+    db: &Db,
+    device_id: &str,
+    batches: Vec<Vec<String>>,
+) -> std::result::Result<usize, String> {
+    let mut queued = 0;
+    for batch in batches {
+        db.enqueue_task(
+            device_id,
+            "get_params",
+            &serde_json::json!({ "paths": batch }),
+        ).map_err(|e| format!("Queued {} batches before error: {}", queued, e))?;
+        queued += 1;
+    }
+    Ok(queued)
+}
+
+
 const FAULT_CONTEXT_OPEN: &str = "<!-- rust-acs-context\n";
 const FAULT_CONTEXT_CLOSE: &str = "\n-->";
 
@@ -1154,6 +1177,50 @@ fn dispatch_next_or_close(state: &CwmpState, sid: &str) -> axum::response::Respo
                         ),
                     );
                 }
+                if zaiv_wlan_pilot(&sess.device_id)
+                    && paths.len() == 1
+                    && paths[0].as_str() == WLAN_TR098_ROOT
+                {
+                    let unsupported =
+                        get_unsupported_subtrees(&state.db, &sess.device_id);
+                    let mut batches = Vec::new();
+
+                    for slot in 1..=4 {
+                        let mut leaves: Vec<String> =
+                            ["SSID", "Enable", "BeaconType", "TotalAssociations"]
+                                .iter()
+                                .map(|leaf| format!("{WLAN_TR098_ROOT}{slot}.{leaf}"))
+                                .filter(|p| !unsupported.contains(p))
+                                .collect();
+
+                        if slot == 1 {
+                            let channel = format!("{WLAN_TR098_ROOT}1.Channel");
+                            if !unsupported.contains(&channel) {
+                                leaves.push(channel);
+                            }
+                        }
+
+                        if !leaves.is_empty() {
+                            batches.push(leaves);
+                        }
+                    }
+
+                    match zaiv_queue_wlan_reads(
+                        &state.db, &sess.device_id, batches
+                    ) {
+                        Ok(n) => {
+                            let _ = state.db.finish_task(
+                                &task.id, "done",
+                                &format!("WLAN refresh expanded into {} read batches", n),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = state.db.finish_task(&task.id, "failed", &e);
+                        }
+                    }
+                    continue;
+                }
+
                 task_paths = paths.clone();
                 xml::build_get_parameter_values(&cwmp_id, &paths)
             }
@@ -2057,7 +2124,11 @@ pub async fn cwmp_handler(
                 };
                 let unsupported = get_unsupported_subtrees(&state.db, &device_id);
                 for subtree in subtrees {
-                    let effective_paths: Vec<String> = if unsupported.contains(&subtree) {
+                    let effective_paths: Vec<String> = if zaiv_wlan_pilot(&device_id)
+                        && subtree.as_str() == WLAN_TR098_ROOT
+                    {
+                        vec![subtree]
+                    } else if unsupported.contains(&subtree) {
                         // Fallback untuk ONT yang menolak parent WLANConfiguration.
                         if subtree == format!("{WLAN_TR098_ROOT}") {
                             wlan_fallback_paths(&unsupported)
@@ -2974,6 +3045,36 @@ pub async fn cwmp_handler(
                     let is_optional_get_9005 = code.trim() == "9005"
                         && sess.active_task_type.as_deref() == Some("get_params");
                     if is_optional_get_9005 {
+                        if zaiv_wlan_pilot(&sess.device_id)
+                            && sess.active_task_paths.len() > 1
+                            && sess.active_task_paths.iter().all(|p|
+                                p.starts_with(WLAN_TR098_ROOT) && !p.ends_with('.')
+                            )
+                        {
+                            let batches = sess.active_task_paths.iter()
+                                .map(|p| vec![p.clone()])
+                                .collect();
+
+                            let result = zaiv_queue_wlan_reads(
+                                &state.db, &sess.device_id, batches
+                            );
+
+                            if let Some(ref tid) = sess.active_task_id {
+                                match result {
+                                    Ok(n) => {
+                                        let _ = state.db.finish_task(
+                                            tid, "done",
+                                            &format!("WLAN fallback: {} individual reads queued", n),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = state.db.finish_task(tid, "failed", &e);
+                                    }
+                                }
+                            }
+                            return dispatch_next_or_close(&state, &sid);
+                        }
+
                         mark_unsupported_subtrees(&state.db, &sess.device_id, &sess.active_task_paths);
                         if let Some(ref tid) = sess.active_task_id {
                             let _ = state.db.finish_task(

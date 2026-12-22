@@ -1,0 +1,49 @@
+name: ZaivNET Rust-ACS Build
+
+on:
+  push:
+    branches:
+      - zaivnet/wlan-pilot
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare Rust
+        run: |
+          rustup update stable --no-self-update
+          rustc +stable --version
+          cargo +stable --version
+
+      - name: Run tests
+        run: cargo +stable test --release --locked -j 2
+
+      - name: Build release
+        run: cargo +stable build --release --locked -j 2
+
+      - name: Prepare binary
+        run: |
+          mkdir -p output
+          cp target/release/rust-acs output/rust-acs-linux-x86_64
+          cd output
+          sha256sum rust-acs-linux-x86_64 > SHA256SUMS
+          file rust-acs-linux-x86_64
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zaivnet-rust-acs-linux-x86_64
+          path: output/
+          retention-days: 30
+          if-no-files-found: error
