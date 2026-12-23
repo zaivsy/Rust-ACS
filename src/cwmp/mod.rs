@@ -1130,6 +1130,20 @@ fn soap_response(xml_body: String, sid: &str) -> impl IntoResponse {
     (StatusCode::OK, headers, xml_body)
 }
 
+// TR-069 ParameterKey maximum length: 32 characters.
+fn zaiv_cwmp_parameter_key() -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("rustacs-{}", &id[..24])
+}
+
+#[cfg(test)]
+#[test]
+fn parameter_key_respects_cwmp_max_length() {
+    let key = zaiv_cwmp_parameter_key();
+    assert_eq!(key.len(), 32);
+    assert!(key.starts_with("rustacs-"));
+}
+
 fn dispatch_next_or_close(state: &CwmpState, sid: &str) -> axum::response::Response {
     let session = state.sessions.lock().unwrap().get(sid).cloned();
     let Some(sess) = session else {
@@ -1138,7 +1152,7 @@ fn dispatch_next_or_close(state: &CwmpState, sid: &str) -> axum::response::Respo
 
     while let Ok(Some(task)) = state.db.pop_next_pending_task(&sess.device_id) {
         let cwmp_id = format!("task-{}", &task.id[..8]);
-        let parameter_key = format!("rustacs-{}", uuid::Uuid::new_v4());
+        let parameter_key = zaiv_cwmp_parameter_key();
         let mut payload: serde_json::Value =
             serde_json::from_str(&task.payload).unwrap_or_default();
 
