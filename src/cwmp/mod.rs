@@ -924,6 +924,70 @@ fn find_download_task_by_command_key(
     fallback
 }
 
+const ZAIV_MAX_GET_9005_FALLBACK_PATHS: usize = 32;
+
+fn zaiv_get_9005_isolation_paths(paths: &[String]) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+
+    let paths: Vec<String> = paths.iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+        .collect();
+
+    if paths.is_empty() || paths.len() > ZAIV_MAX_GET_9005_FALLBACK_PATHS {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+#[cfg(test)]
+mod zaiv_get_9005_tests {
+    use super::*;
+
+    #[test]
+    fn isolates_multiple_paths() {
+        let paths = vec![
+            "InternetGatewayDevice.DeviceInfo.".to_string(),
+            "InternetGatewayDevice.ManagementServer.".to_string(),
+            "InternetGatewayDevice.UserInterface.".to_string(),
+        ];
+
+        assert_eq!(
+            zaiv_get_9005_isolation_paths(&paths),
+            Some(paths.clone())
+        );
+    }
+
+    #[test]
+    fn removes_duplicate_and_empty_paths() {
+        let paths = vec![
+            "Device.Info.".to_string(),
+            "Device.Info.".to_string(),
+            " ".to_string(),
+            " Device.WiFi. ".to_string(),
+        ];
+
+        assert_eq!(
+            zaiv_get_9005_isolation_paths(&paths),
+            Some(vec![
+                "Device.Info.".to_string(),
+                "Device.WiFi.".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn enforces_safe_batch_limit() {
+        let paths: Vec<String> =
+            (0..33).map(|n| format!("Device.Test.{}.", n)).collect();
+
+        assert!(zaiv_get_9005_isolation_paths(&paths).is_none());
+        assert!(zaiv_get_9005_isolation_paths(&paths[..32]).is_some());
+        assert!(zaiv_get_9005_isolation_paths(&[]).is_none());
+    }
+}
+
 fn mark_unsupported_subtrees(db: &Db, device_id: &str, paths: &[String]) {
     if paths.is_empty() {
         return;
@@ -3086,6 +3150,61 @@ pub async fn cwmp_handler(
                                     }
                                 }
                             }
+                            return dispatch_next_or_close(&state, &sid);
+                        }
+
+                        // ZaivNET V3: isolate ambiguous multi-path GPV faults
+                        // before learning unsupported parameter paths.
+                        if sess.active_task_paths.len() > 1 {
+                            let mut queued = 0usize;
+                            let mut errors = 0usize;
+
+                            let Some(paths) =
+                                zaiv_get_9005_isolation_paths(&sess.active_task_paths)
+                            else {
+                                if let Some(ref tid) = sess.active_task_id {
+                                    let _ = state.db.finish_task(
+                                        tid,
+                                        "failed",
+                                        "Fault 9005: batch exceeds safe isolation limit",
+                                    );
+                                }
+                                return dispatch_next_or_close(&state, &sid);
+                            };
+
+                            for path in &paths {
+                                match state.db.enqueue_task(
+                                    &sess.device_id,
+                                    "get_params",
+                                    &serde_json::json!({
+                                        "paths": [path]
+                                    }),
+                                ) {
+                                    Ok(_) => queued += 1,
+                                    Err(_) => errors += 1,
+                                }
+                            }
+
+                            let result = format!(
+                                "Fault 9005 isolation: {} individual reads queued, {} errors",
+                                queued, errors
+                            );
+
+                            info!(
+                                "CWMP {} on {}",
+                                result, sess.device_id
+                            );
+
+                            if let Some(ref tid) = sess.active_task_id {
+                                let _ = state.db.finish_task(
+                                    tid,
+                                    if errors == 0 { "done" } else { "failed" },
+                                    &result,
+                                );
+                            }
+
+                            // Never learn unsupported paths from an ambiguous
+                            // multi-path fault. Individual reads will do that.
                             return dispatch_next_or_close(&state, &sid);
                         }
 
