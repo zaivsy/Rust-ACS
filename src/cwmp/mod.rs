@@ -1824,27 +1824,31 @@ async fn cwmp_handler_inner(
         }
     }
 
-    // ZAIVNET: F670 byte-level UTF-8 recovery v2.
+    // ZAIVNET: F670 pre-parser XML sanitization v3.
     let target_ip = std::env::var("ZAIVNET_CWMP_UTF8_IP")
         .ok()
         .and_then(|ip| ip.parse::<IpAddr>().ok());
 
-    let (body, recovered) = match String::from_utf8(body.to_vec()) {
-        Ok(text) => (text, None),
-
-        Err(err) if target_ip == Some(peer_ip) => {
-            match xml::recover_f670_inform_utf8(err.as_bytes()) {
-                Ok((clean, count)) => (clean, Some(count)),
-                Err(reason) => {
-                    warn!("ZAIVNET F670: UTF-8 recovery rejected: {}", reason);
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
+    let (body, recovered) = if target_ip == Some(peer_ip)
+        && xml::f670_inform_candidate(body.as_ref())
+    {
+        match xml::recover_f670_inform_utf8(body.as_ref()) {
+            Ok((clean, count)) => (
+                clean,
+                if count > 0 { Some(count) } else { None }
+            ),
+            Err(reason) => {
+                warn!("ZAIVNET F670: XML sanitization rejected: {}", reason);
+                return StatusCode::BAD_REQUEST.into_response();
             }
         }
-
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "Invalid CWMP UTF-8")
-                .into_response();
+    } else {
+        match String::from_utf8(body.to_vec()) {
+            Ok(text) => (text, None),
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "Invalid CWMP UTF-8")
+                    .into_response();
+            }
         }
     };
 
@@ -1852,17 +1856,17 @@ async fn cwmp_handler_inner(
 
     if let Some(count) = recovered {
         let xml::CwmpMessage::Inform(ref inf) = msg else {
-            warn!("ZAIVNET F670: recovered XML is not a valid Inform");
+            warn!("ZAIVNET F670: sanitized XML is not a valid Inform");
             return StatusCode::BAD_REQUEST.into_response();
         };
 
         if !zaivnet_cr_url_target(peer_ip, &device_id_from_inform(inf)) {
-            warn!("ZAIVNET F670: recovered Inform identity mismatch");
+            warn!("ZAIVNET F670: sanitized Inform identity mismatch");
             return StatusCode::BAD_REQUEST.into_response();
         }
 
         warn!(
-            "ZAIVNET F670: recovered Inform UTF-8 v2; ignored {} corrupted parameters",
+            "ZAIVNET F670: recovered Inform XML v3; ignored {} corrupted parameters",
             count
         );
     }

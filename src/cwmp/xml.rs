@@ -1059,100 +1059,158 @@ mod tests {
     }
 }
 
-pub fn recover_f670_inform_utf8(
-    raw: &[u8],
-) -> Result<(String, usize), &'static str> {
-    let mut reader = Reader::from_reader(raw);
-    reader.config_mut().trim_text(false);
 
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut pvs_start: Option<usize> = None;
-    let mut damaged = false;
+fn f670_xml_chars_valid(s: &str) -> bool {
+    s.chars().all(|c| matches!(
+        c as u32,
+        0x9 | 0xa | 0xd |
+        0x20..=0xd7ff |
+        0xe000..=0xfffd |
+        0x10000..=0x10ffff
+    ))
+}
+
+fn f670_plain_value_valid(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+
+    if !f670_xml_chars_valid(text) {
+        return false;
+    }
+
+    quick_xml::escape::unescape(text)
+        .map(|v| f670_xml_chars_valid(v.as_ref()))
+        .unwrap_or(false)
+}
+
+fn f670_xml_structure_valid(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+
+    if !f670_xml_chars_valid(text) {
+        return false;
+    }
+
+    let mut reader = Reader::from_str(text);
+    let mut depth = 0usize;
+    let mut roots = 0usize;
 
     loop {
-        let start = reader.buffer_position() as usize;
-        let event = reader.read_event()
-            .map_err(|_| "malformed XML structure")?;
-        let end = reader.buffer_position() as usize;
-
-        let bytes = raw.get(start..end)
-            .ok_or("invalid XML byte range")?;
-
-        if std::str::from_utf8(bytes).is_err() {
-            let inside_value = pvs_start.is_some()
-                && stack.last().map(|v| v.as_slice())
-                    == Some(&b"Value"[..])
-                && stack.iter().rev().nth(1).map(|v| v.as_slice())
-                    == Some(&b"ParameterValueStruct"[..]);
-
-            if inside_value
-                && matches!(&event, Event::Text(_) | Event::CData(_))
-            {
-                damaged = true;
-            } else {
-                return Err("invalid UTF-8 outside parameter value");
-            }
-        }
-
-        match event {
-            Event::Start(e) => {
-                let name = e.local_name().as_ref().to_vec();
-
-                if name == b"ParameterValueStruct" {
-                    if pvs_start.is_some() {
-                        return Err("nested ParameterValueStruct");
-                    }
-                    pvs_start = Some(start);
-                    damaged = false;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if e.attributes().any(|a| a.is_err()) {
+                    return false;
                 }
-
-                stack.push(name);
-            }
-
-            Event::End(e) => {
-                if e.local_name().as_ref() == b"ParameterValueStruct" {
-                    let begin = pvs_start.take()
-                        .ok_or("unmatched ParameterValueStruct")?;
-
-                    if damaged {
-                        ranges.push((begin, end));
-                    }
-
-                    damaged = false;
+                if depth == 0 {
+                    roots += 1;
                 }
-
-                stack.pop().ok_or("unmatched XML element")?;
+                depth += 1;
             }
-
-            Event::Eof => break,
+            Ok(Event::Empty(e)) => {
+                if e.attributes().any(|a| a.is_err()) {
+                    return false;
+                }
+                if depth == 0 {
+                    roots += 1;
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Ok(Event::Text(e)) => {
+                if !f670_plain_value_valid(e.as_ref()) {
+                    return false;
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let Ok(name) = std::str::from_utf8(e.as_ref()) else {
+                    return false;
+                };
+                let reference = format!("&{};", name);
+                if !f670_plain_value_valid(reference.as_bytes()) {
+                    return false;
+                }
+            }
+            Ok(Event::DocType(_)) => return false,
+            Ok(Event::Eof) => return depth == 0 && roots == 1,
+            Err(_) => return false,
             _ => {}
         }
     }
+}
 
-    if !stack.is_empty() || pvs_start.is_some() {
-        return Err("incomplete XML");
-    }
+pub fn f670_inform_candidate(raw: &[u8]) -> bool {
+    static PATTERN: std::sync::OnceLock<regex::bytes::Regex> =
+        std::sync::OnceLock::new();
 
-    if ranges.is_empty() {
-        return Err("no recoverable parameter values");
-    }
+    PATTERN.get_or_init(|| {
+        regex::bytes::Regex::new(
+            r"(?-u)<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?Inform(?:\s|>)"
+        ).unwrap()
+    }).is_match(raw)
+}
 
-    let count = ranges.len();
+pub fn recover_f670_inform_utf8(
+    raw: &[u8],
+) -> Result<(String, usize), &'static str> {
+    static PATTERN: std::sync::OnceLock<regex::bytes::Regex> =
+        std::sync::OnceLock::new();
+
+    let re = PATTERN.get_or_init(|| {
+        regex::bytes::Regex::new(concat!(
+            r"(?s-u)<(?P<open>(?:[\w.-]+:)?ParameterValueStruct)\b[^<>]*>",
+            r"\s*<Name>[\w.:-]+</Name>",
+            r"\s*<Value\b[^<>]*>(?P<value>[^<]*)</Value>",
+            r"\s*</(?P<close>(?:[\w.-]+:)?ParameterValueStruct)>"
+        )).unwrap()
+    });
+
     let mut clean = Vec::with_capacity(raw.len());
-    let mut cursor = 0;
+    let mut cursor = 0usize;
+    let mut count = 0usize;
 
-    for (start, end) in ranges {
-        clean.extend_from_slice(&raw[cursor..start]);
-        cursor = end;
+    for cap in re.captures_iter(raw) {
+        let block = cap.get(0).ok_or("missing parameter block")?;
+        let val = cap.name("value").ok_or("missing value")?;
+
+        if f670_plain_value_valid(val.as_bytes()) {
+            continue;
+        }
+
+        if cap.name("open").map(|m| m.as_bytes())
+            != cap.name("close").map(|m| m.as_bytes())
+        {
+            return Err("mismatched parameter tags");
+        }
+
+        let mut structure = Vec::new();
+        structure.extend_from_slice(&raw[block.start()..val.start()]);
+        structure.extend_from_slice(&raw[val.end()..block.end()]);
+
+        if !f670_xml_structure_valid(&structure) {
+            return Err("unsafe parameter structure");
+        }
+
+        clean.extend_from_slice(&raw[cursor..block.start()]);
+        cursor = block.end();
+        count += 1;
     }
 
     clean.extend_from_slice(&raw[cursor..]);
 
-    let xml = String::from_utf8(clean)
+    if !f670_xml_structure_valid(&clean) {
+        return Err("XML still malformed after sanitization");
+    }
+
+    let text = String::from_utf8(clean)
         .map_err(|_| "remaining invalid UTF-8")?;
 
-    Ok((xml, count))
+    Ok((text, count))
 }
 
 #[cfg(test)]
@@ -1189,6 +1247,33 @@ mod zaivnet_utf8_recovery_tests {
 <Name>\xff</Name><Value>123</Value>\
 </ParameterValueStruct></Inform>";
 
+        assert!(recover_f670_inform_utf8(raw).is_err());
+    }
+}
+
+#[cfg(test)]
+mod zaivnet_xml_v3_tests {
+    use super::*;
+
+    #[test]
+    fn removes_control_bytes_and_bare_ampersands() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>A</Name><Value>abc\x00</Value></ParameterValueStruct>\
+<ParameterValueStruct><Name>B</Name><Value>abc&broken</Value></ParameterValueStruct>\
+<ParameterValueStruct><Name>C</Name><Value>valid&amp;text</Value></ParameterValueStruct>\
+</Inform>";
+
+        let (clean, count) = recover_f670_inform_utf8(raw).unwrap();
+
+        assert_eq!(count, 2);
+        assert!(!clean.contains("<Name>A</Name>"));
+        assert!(!clean.contains("<Name>B</Name>"));
+        assert!(clean.contains("<Value>valid&amp;text</Value>"));
+    }
+
+    #[test]
+    fn rejects_control_bytes_outside_parameter() {
+        let raw = b"<Inform><SerialNumber>\x00</SerialNumber></Inform>";
         assert!(recover_f670_inform_utf8(raw).is_err());
     }
 }
