@@ -1866,7 +1866,7 @@ async fn cwmp_handler_inner(
         }
 
         warn!(
-            "ZAIVNET F670: recovered Inform XML v3; ignored {} corrupted parameters",
+            "ZAIVNET F670: recovered Inform XML v4; ignored {} corrupted parameters",
             count
         );
     }

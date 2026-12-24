@@ -1158,29 +1158,41 @@ pub fn f670_inform_candidate(raw: &[u8]) -> bool {
 pub fn recover_f670_inform_utf8(
     raw: &[u8],
 ) -> Result<(String, usize), &'static str> {
-    static PATTERN: std::sync::OnceLock<regex::bytes::Regex> =
+    static BLOCK: std::sync::OnceLock<regex::bytes::Regex> =
+        std::sync::OnceLock::new();
+    static INNER: std::sync::OnceLock<regex::bytes::Regex> =
+        std::sync::OnceLock::new();
+    static MARKUP: std::sync::OnceLock<regex::bytes::Regex> =
         std::sync::OnceLock::new();
 
-    let re = PATTERN.get_or_init(|| {
+    let block_re = BLOCK.get_or_init(|| {
         regex::bytes::Regex::new(concat!(
             r"(?s-u)<(?P<open>(?:[\w.-]+:)?ParameterValueStruct)\b[^<>]*>",
-            r"\s*<Name>[\w.:-]+</Name>",
-            r"\s*<Value\b[^<>]*>(?P<value>[^<]*)</Value>",
-            r"\s*</(?P<close>(?:[\w.-]+:)?ParameterValueStruct)>"
+            r"(?P<inner>.*?)",
+            r"</(?P<close>(?:[\w.-]+:)?ParameterValueStruct)>"
         )).unwrap()
+    });
+
+    let inner_re = INNER.get_or_init(|| {
+        regex::bytes::Regex::new(concat!(
+            r"(?s-u)\A\s*<Name>[\w.:-]+</Name>",
+            r"\s*<Value\b[^<>]*>(?P<value>.*?)</Value>\s*\z"
+        )).unwrap()
+    });
+
+    let markup_re = MARKUP.get_or_init(|| {
+        regex::bytes::Regex::new(
+            r"(?-u)<(?:[!?/]|[A-Za-z_:][A-Za-z0-9_.:-]*[\x09\x0a\x0d\x20/>])"
+        ).unwrap()
     });
 
     let mut clean = Vec::with_capacity(raw.len());
     let mut cursor = 0usize;
     let mut count = 0usize;
 
-    for cap in re.captures_iter(raw) {
+    for cap in block_re.captures_iter(raw) {
         let block = cap.get(0).ok_or("missing parameter block")?;
-        let val = cap.name("value").ok_or("missing value")?;
-
-        if f670_plain_value_valid(val.as_bytes()) {
-            continue;
-        }
+        let contents = cap.name("inner").ok_or("missing inner block")?;
 
         if cap.name("open").map(|m| m.as_bytes())
             != cap.name("close").map(|m| m.as_bytes())
@@ -1188,9 +1200,34 @@ pub fn recover_f670_inform_utf8(
             return Err("mismatched parameter tags");
         }
 
+        let Some(inner_cap) = inner_re.captures(contents.as_bytes())
+        else {
+            continue;
+        };
+
+        let val = inner_cap.name("value").ok_or("missing value")?;
+        let value = val.as_bytes();
+
+        if !value.contains(&b'<') && f670_plain_value_valid(value) {
+            continue;
+        }
+
+        // Preserve valid XML markup. Never discard malformed
+        // nested markup or structural boundaries.
+        if markup_re.is_match(value) {
+            if f670_xml_structure_valid(block.as_bytes()) {
+                continue;
+            }
+
+            return Err("unsafe markup inside parameter value");
+        }
+
+        let value_start = contents.start() + val.start();
+        let value_end = contents.start() + val.end();
+
         let mut structure = Vec::new();
-        structure.extend_from_slice(&raw[block.start()..val.start()]);
-        structure.extend_from_slice(&raw[val.end()..block.end()]);
+        structure.extend_from_slice(&raw[block.start()..value_start]);
+        structure.extend_from_slice(&raw[value_end..block.end()]);
 
         if !f670_xml_structure_valid(&structure) {
             return Err("unsafe parameter structure");
@@ -1275,5 +1312,61 @@ mod zaivnet_xml_v3_tests {
     fn rejects_control_bytes_outside_parameter() {
         let raw = b"<Inform><SerialNumber>\x00</SerialNumber></Inform>";
         assert!(recover_f670_inform_utf8(raw).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod zaivnet_xml_v4_tests {
+    use super::*;
+
+    #[test]
+    fn removes_literal_less_than_in_corrupted_value() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>Bad</Name><Value>\xff<\x01</Value></ParameterValueStruct>\
+<ParameterValueStruct><Name>Good</Name><Value>123</Value></ParameterValueStruct>\
+</Inform>";
+
+        let (clean, count) = recover_f670_inform_utf8(raw).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(!clean.contains("<Name>Bad</Name>"));
+        assert!(clean.contains("<Name>Good</Name>"));
+        assert!(clean.contains("<Value>123</Value>"));
+    }
+
+    #[test]
+    fn preserves_escaped_less_than() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>Good</Name><Value>a&lt;b</Value></ParameterValueStruct>\
+</Inform>";
+
+        let (clean, count) = recover_f670_inform_utf8(raw).unwrap();
+
+        assert_eq!(count, 0);
+        assert!(clean.contains("a&lt;b"));
+    }
+
+    #[test]
+    fn rejects_corrupted_structural_markup() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>Bad</Name><Value>\xff</DeviceId></Value></ParameterValueStruct>\
+</Inform>";
+
+        assert!(recover_f670_inform_utf8(raw).is_err());
+    }
+
+    #[test]
+    fn preserves_empty_value_and_recovers_next_parameter() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>Empty</Name><Value/></ParameterValueStruct>\
+<ParameterValueStruct><Name>Bad</Name><Value>\xff<\x01</Value></ParameterValueStruct>\
+</Inform>";
+
+        let (clean, count) = recover_f670_inform_utf8(raw).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(clean.contains("<Name>Empty</Name>"));
+        assert!(!clean.contains("<Name>Bad</Name>"));
     }
 }
