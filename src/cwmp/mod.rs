@@ -1683,7 +1683,7 @@ pub async fn cwmp_handler(
     State(state): State<CwmpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: String,
+    body: Bytes,
 ) -> impl IntoResponse {
     state.cleanup_sessions();
     let peer_ip = peer.ip();
@@ -1741,7 +1741,51 @@ pub async fn cwmp_handler(
         }
     }
 
-    let msg = xml::parse_cwmp_xml(&body);
+    // ZAIVNET: F670 Inform invalid UTF-8 compatibility.
+    let (body, recovered_utf8) = match String::from_utf8(body.to_vec()) {
+        Ok(text) => (text, false),
+        Err(err) if std::env::var("ZAIVNET_CWMP_UTF8_IP")
+            .ok()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            == Some(peer_ip) => {
+            (String::from_utf8_lossy(err.as_bytes()).into_owned(), true)
+        }
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "Invalid CWMP UTF-8")
+                .into_response();
+        }
+    };
+
+    let mut msg = xml::parse_cwmp_xml(&body);
+
+    if recovered_utf8 {
+        let xml::CwmpMessage::Inform(ref mut inf) = msg else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+
+        if std::env::var("ZAIVNET_CWMP_UTF8_DEVICE_ID")
+            .ok().as_deref()
+            != Some(device_id_from_inform(inf).as_str()) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+
+        let replacements = body.matches('\u{fffd}').count();
+        let value_replacements: usize = inf.params.values()
+            .map(|(value, _)| value.matches('\u{fffd}').count())
+            .sum();
+
+        if replacements == 0 || replacements != value_replacements {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+
+        let before = inf.params.len();
+        inf.params.retain(|_, (value, _)| !value.contains('\u{fffd}'));
+
+        warn!(
+            "ZAIVNET F670: recovered Inform UTF-8; ignored {} corrupted parameters",
+            before - inf.params.len()
+        );
+    }
     let allow_peer_fallback = !matches!(msg, xml::CwmpMessage::Inform(_));
     let mut existing_sid = resolve_session_sid(&state, &headers, peer_ip, allow_peer_fallback);
     let rate_key = cwmp_rate_key(
