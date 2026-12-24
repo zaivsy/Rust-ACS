@@ -1679,6 +1679,57 @@ fn cwmp_basic_auth_matches(headers: &HeaderMap, expected_user: &str, expected_pa
         & crate::util::constant_time_eq(pass, expected_pass)
 }
 
+
+fn zaivnet_cr_url_valid(value: &str) -> bool {
+    if value.chars().any(|c|
+        c.is_control() || c.is_whitespace() || c == '\u{fffd}'
+    ) {
+        return false;
+    }
+
+    reqwest::Url::parse(value).map(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+    }).unwrap_or(false)
+}
+
+fn zaivnet_cr_url_target(peer: IpAddr, device_id: &str) -> bool {
+    std::env::var("ZAIVNET_CWMP_UTF8_IP")
+        .ok()
+        .and_then(|v| v.parse::<IpAddr>().ok())
+        == Some(peer)
+    && std::env::var("ZAIVNET_CWMP_UTF8_DEVICE_ID")
+        .ok().as_deref() == Some(device_id)
+}
+
+fn zaivnet_guard_cr_url(
+    params: &mut HashMap<String, (String, String)>,
+    previous: &str,
+) {
+    for path in [
+        "InternetGatewayDevice.ManagementServer.ConnectionRequestURL",
+        "Device.ManagementServer.ConnectionRequestURL",
+    ] {
+        let invalid = params.get(path)
+            .map(|(v, _)| !zaivnet_cr_url_valid(v))
+            .unwrap_or(false);
+
+        if !invalid {
+            continue;
+        }
+
+        if zaivnet_cr_url_valid(previous) {
+            if let Some((value, _)) = params.get_mut(path) {
+                *value = previous.to_owned();
+            }
+        } else {
+            params.remove(path);
+        }
+
+        warn!("ZAIVNET F670: ignored invalid ConnectionRequestURL");
+    }
+}
+
 pub async fn cwmp_handler(
     State(state): State<CwmpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1843,12 +1894,20 @@ pub async fn cwmp_handler(
         .map(|did| CwmpAuditGuard::new(state.db.clone(), did, cwmp_message_label(&msg)));
 
     match msg {
-        xml::CwmpMessage::Inform(inf) => {
+        xml::CwmpMessage::Inform(mut inf) => {
             let oui = if inf.oui.is_empty() { "000000".to_string() } else { inf.oui.clone() };
             let pc = if inf.product_class.is_empty() { "ONU".to_string() } else { inf.product_class.clone() };
             let sn = if inf.serial_number.is_empty() { "UNKNOWN".to_string() } else { inf.serial_number.clone() };
             let device_id = device_id_from_inform(&inf);
             let existing_device = state.db.get_device(&device_id).ok().flatten();
+
+            if zaivnet_cr_url_target(peer_ip, &device_id) {
+                let previous = existing_device.as_ref()
+                    .map(|d| d.connection_request_url.as_str())
+                    .unwrap_or("");
+                zaivnet_guard_cr_url(&mut inf.params, previous);
+            }
+
 
             let has_tr181 = inf.params.keys().any(|k| k.starts_with("Device."))
                 && !inf.params.keys().any(|k| k.starts_with("InternetGatewayDevice."));
@@ -2325,7 +2384,7 @@ pub async fn cwmp_handler(
             dispatch_next_or_close(&state, &sid)
         }
 
-        xml::CwmpMessage::GetParameterValuesResponse { params, .. } => {
+        xml::CwmpMessage::GetParameterValuesResponse { mut params, .. } => {
             if let Some(sid) = existing_sid.clone() {
                 let sess_opt = state.sessions.lock().unwrap().get(&sid).cloned();
                 if let Some(sess) = sess_opt {
@@ -2337,6 +2396,13 @@ pub async fn cwmp_handler(
                         );
                     }
                     if let Ok(Some(mut dev)) = state.db.get_device(&sess.device_id) {
+                        if zaivnet_cr_url_target(peer_ip, &sess.device_id) {
+                            zaivnet_guard_cr_url(
+                                &mut params,
+                                &dev.connection_request_url,
+                            );
+                        }
+
                         let prune_prefixes: Vec<String> = sess
                             .active_task_paths
                             .iter()
@@ -4287,5 +4353,43 @@ mod tests {
         // Duplicate merge must not grow the list.
         merge_refresh_paths_into_after_set(&mut payload, &paths);
         assert_eq!(payload["after_set"][0]["refresh_paths"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod zaivnet_cr_url_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_corrupted_connection_request_urls() {
+        for value in ["", "abc", "\u{fffd}", "\0abc", "ftp://example.com"] {
+            assert!(!zaivnet_cr_url_valid(value));
+        }
+
+        assert!(zaivnet_cr_url_valid("http://192.0.2.10:58000/test"));
+        assert!(zaivnet_cr_url_valid("https://example.com/test"));
+    }
+
+    #[test]
+    fn preserves_last_valid_connection_request_url() {
+        let path = "InternetGatewayDevice.ManagementServer.ConnectionRequestURL";
+        let previous = "http://192.0.2.10:58000/test";
+        let mut params = HashMap::new();
+
+        params.insert(path.to_string(), ("abc".into(), "xsd:string".into()));
+        zaivnet_guard_cr_url(&mut params, previous);
+
+        assert_eq!(params[path].0, previous);
+
+        let new_url = "http://192.0.2.10:58000/new";
+        params.insert(path.to_string(), (new_url.into(), "xsd:string".into()));
+        zaivnet_guard_cr_url(&mut params, previous);
+
+        assert_eq!(params[path].0, new_url);
+
+        params.insert(path.to_string(), ("abc".into(), "xsd:string".into()));
+        zaivnet_guard_cr_url(&mut params, "");
+
+        assert!(!params.contains_key(path));
     }
 }
