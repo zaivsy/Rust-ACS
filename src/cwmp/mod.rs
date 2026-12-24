@@ -1736,6 +1736,38 @@ pub async fn cwmp_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let mut response = cwmp_handler_inner(
+        State(state),
+        ConnectInfo(peer),
+        headers,
+        body,
+    ).await.into_response();
+
+    let target_ip = std::env::var("ZAIVNET_CWMP_UTF8_IP")
+        .ok()
+        .and_then(|ip| ip.parse::<IpAddr>().ok());
+
+    if target_ip == Some(peer.ip()) {
+        if response.status() == StatusCode::NO_CONTENT {
+            response.headers_mut().insert(
+                header::CONNECTION,
+                axum::http::HeaderValue::from_static("close"),
+            );
+            info!("ZAIVNET F670: closing terminal CWMP HTTP session");
+        } else if response.status() == StatusCode::BAD_REQUEST {
+            warn!("ZAIVNET F670: CWMP request rejected with HTTP 400");
+        }
+    }
+
+    response
+}
+
+async fn cwmp_handler_inner(
+    State(state): State<CwmpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
     state.cleanup_sessions();
     let peer_ip = peer.ip();
     const HOT_SETTING_KEYS: &[&str] = &[
