@@ -1824,51 +1824,49 @@ async fn cwmp_handler_inner(
         }
     }
 
-    // ZAIVNET: F670 Inform invalid UTF-8 compatibility.
-    let (body, recovered_utf8) = match String::from_utf8(body.to_vec()) {
-        Ok(text) => (text, false),
-        Err(err) if std::env::var("ZAIVNET_CWMP_UTF8_IP")
-            .ok()
-            .and_then(|ip| ip.parse::<IpAddr>().ok())
-            == Some(peer_ip) => {
-            (String::from_utf8_lossy(err.as_bytes()).into_owned(), true)
+    // ZAIVNET: F670 byte-level UTF-8 recovery v2.
+    let target_ip = std::env::var("ZAIVNET_CWMP_UTF8_IP")
+        .ok()
+        .and_then(|ip| ip.parse::<IpAddr>().ok());
+
+    let (body, recovered) = match String::from_utf8(body.to_vec()) {
+        Ok(text) => (text, None),
+
+        Err(err) if target_ip == Some(peer_ip) => {
+            match xml::recover_f670_inform_utf8(err.as_bytes()) {
+                Ok((clean, count)) => (clean, Some(count)),
+                Err(reason) => {
+                    warn!("ZAIVNET F670: UTF-8 recovery rejected: {}", reason);
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+            }
         }
+
         Err(_) => {
             return (StatusCode::BAD_REQUEST, "Invalid CWMP UTF-8")
                 .into_response();
         }
     };
 
-    let mut msg = xml::parse_cwmp_xml(&body);
+    let msg = xml::parse_cwmp_xml(&body);
 
-    if recovered_utf8 {
-        let xml::CwmpMessage::Inform(ref mut inf) = msg else {
+    if let Some(count) = recovered {
+        let xml::CwmpMessage::Inform(ref inf) = msg else {
+            warn!("ZAIVNET F670: recovered XML is not a valid Inform");
             return StatusCode::BAD_REQUEST.into_response();
         };
 
-        if std::env::var("ZAIVNET_CWMP_UTF8_DEVICE_ID")
-            .ok().as_deref()
-            != Some(device_id_from_inform(inf).as_str()) {
+        if !zaivnet_cr_url_target(peer_ip, &device_id_from_inform(inf)) {
+            warn!("ZAIVNET F670: recovered Inform identity mismatch");
             return StatusCode::BAD_REQUEST.into_response();
         }
-
-        let replacements = body.matches('\u{fffd}').count();
-        let value_replacements: usize = inf.params.values()
-            .map(|(value, _)| value.matches('\u{fffd}').count())
-            .sum();
-
-        if replacements == 0 || replacements != value_replacements {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-
-        let before = inf.params.len();
-        inf.params.retain(|_, (value, _)| !value.contains('\u{fffd}'));
 
         warn!(
-            "ZAIVNET F670: recovered Inform UTF-8; ignored {} corrupted parameters",
-            before - inf.params.len()
+            "ZAIVNET F670: recovered Inform UTF-8 v2; ignored {} corrupted parameters",
+            count
         );
     }
+
     let allow_peer_fallback = !matches!(msg, xml::CwmpMessage::Inform(_));
     let mut existing_sid = resolve_session_sid(&state, &headers, peer_ip, allow_peer_fallback);
     let rate_key = cwmp_rate_key(

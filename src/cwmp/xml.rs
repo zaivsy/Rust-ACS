@@ -1058,3 +1058,137 @@ mod tests {
             .contains("<CommandKey>cmd-2</CommandKey>"));
     }
 }
+
+pub fn recover_f670_inform_utf8(
+    raw: &[u8],
+) -> Result<(String, usize), &'static str> {
+    let mut reader = Reader::from_reader(raw);
+    reader.config_mut().trim_text(false);
+
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pvs_start: Option<usize> = None;
+    let mut damaged = false;
+
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event()
+            .map_err(|_| "malformed XML structure")?;
+        let end = reader.buffer_position() as usize;
+
+        let bytes = raw.get(start..end)
+            .ok_or("invalid XML byte range")?;
+
+        if std::str::from_utf8(bytes).is_err() {
+            let inside_value = pvs_start.is_some()
+                && stack.last().map(|v| v.as_slice())
+                    == Some(&b"Value"[..])
+                && stack.iter().rev().nth(1).map(|v| v.as_slice())
+                    == Some(&b"ParameterValueStruct"[..]);
+
+            if inside_value
+                && matches!(&event, Event::Text(_) | Event::CData(_))
+            {
+                damaged = true;
+            } else {
+                return Err("invalid UTF-8 outside parameter value");
+            }
+        }
+
+        match event {
+            Event::Start(e) => {
+                let name = e.local_name().as_ref().to_vec();
+
+                if name == b"ParameterValueStruct" {
+                    if pvs_start.is_some() {
+                        return Err("nested ParameterValueStruct");
+                    }
+                    pvs_start = Some(start);
+                    damaged = false;
+                }
+
+                stack.push(name);
+            }
+
+            Event::End(e) => {
+                if e.local_name().as_ref() == b"ParameterValueStruct" {
+                    let begin = pvs_start.take()
+                        .ok_or("unmatched ParameterValueStruct")?;
+
+                    if damaged {
+                        ranges.push((begin, end));
+                    }
+
+                    damaged = false;
+                }
+
+                stack.pop().ok_or("unmatched XML element")?;
+            }
+
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if !stack.is_empty() || pvs_start.is_some() {
+        return Err("incomplete XML");
+    }
+
+    if ranges.is_empty() {
+        return Err("no recoverable parameter values");
+    }
+
+    let count = ranges.len();
+    let mut clean = Vec::with_capacity(raw.len());
+    let mut cursor = 0;
+
+    for (start, end) in ranges {
+        clean.extend_from_slice(&raw[cursor..start]);
+        cursor = end;
+    }
+
+    clean.extend_from_slice(&raw[cursor..]);
+
+    let xml = String::from_utf8(clean)
+        .map_err(|_| "remaining invalid UTF-8")?;
+
+    Ok((xml, count))
+}
+
+#[cfg(test)]
+mod zaivnet_utf8_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn removes_only_corrupted_parameter() {
+        let raw = b"<Inform>\
+<ParameterValueStruct><Name>Bad</Name><Value>\xff&amp;tail</Value></ParameterValueStruct>\
+<ParameterValueStruct><Name>Good</Name><Value>123</Value></ParameterValueStruct>\
+</Inform>";
+
+        let (clean, count) = recover_f670_inform_utf8(raw).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(!clean.contains("<Name>Bad</Name>"));
+        assert!(clean.contains("<Name>Good</Name>"));
+        assert!(clean.contains("<Value>123</Value>"));
+    }
+
+    #[test]
+    fn rejects_corrupted_device_identity() {
+        let raw = b"<Inform><DeviceId>\
+<SerialNumber>\xff</SerialNumber>\
+</DeviceId></Inform>";
+
+        assert!(recover_f670_inform_utf8(raw).is_err());
+    }
+
+    #[test]
+    fn rejects_corrupted_parameter_name() {
+        let raw = b"<Inform><ParameterValueStruct>\
+<Name>\xff</Name><Value>123</Value>\
+</ParameterValueStruct></Inform>";
+
+        assert!(recover_f670_inform_utf8(raw).is_err());
+    }
+}
