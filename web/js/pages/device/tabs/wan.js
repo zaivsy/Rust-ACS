@@ -39,7 +39,19 @@ function collectWanModes(params) {
     params.map(p => [p.path, p.value])
   );
 
+
+  const nokiaBridgeVerified = [
+    'InternetGatewayDevice.DeviceInfo.ModelName',
+    'InternetGatewayDevice.DeviceInfo.ProductClass',
+    'DeviceID.ProductClass'
+  ].some(path =>
+    String(values.get(path)).toUpperCase() === 'G-240W-L'
+  ) && String(values.get(
+    'InternetGatewayDevice.DeviceInfo.SoftwareVersion'
+  )) === '3FE46606CGBA08';
+
   const nokiaBridgeObserved = params.some(p => {
+
     if (!/^InternetGatewayDevice\.WANDevice\.1\.WANConnectionDevice\.\d+\.WANPPPConnection\.\d+\.ConnectionType$/.test(p.path)) {
       return false;
     }
@@ -55,7 +67,7 @@ function collectWanModes(params) {
   });
 
   if (
-    nokiaBridgeObserved
+    (nokiaBridgeObserved || nokiaBridgeVerified)
     && modes.WANPPPConnection.length
     && !modes.WANPPPConnection.some(
       mode => mode.toLowerCase() === 'pppoe_bridged'

@@ -2946,6 +2946,25 @@ fn advertised_connection_types(
 
 
 // Trust a Nokia PPP bridge that is already working on this device.
+
+// Verified device/firmware capability, independent of existing WANs.
+fn verified_nokia_g240w_bridge(
+    params: &HashMap<String, String>
+) -> bool {
+    let model_ok = [
+        "InternetGatewayDevice.DeviceInfo.ModelName",
+        "InternetGatewayDevice.DeviceInfo.ProductClass",
+        "DeviceID.ProductClass",
+    ].iter().any(|path| {
+        params.get(*path)
+            .is_some_and(|v| v.eq_ignore_ascii_case("G-240W-L"))
+    });
+
+    model_ok && params.get(
+        "InternetGatewayDevice.DeviceInfo.SoftwareVersion"
+    ).is_some_and(|v| v == "3FE46606CGBA08")
+}
+
 fn observed_nokia_ppp_bridge(
     all_params: &HashMap<String, String>
 ) -> bool {
@@ -3026,7 +3045,10 @@ fn resolve_wan_connection_mode(
         && !all_params.keys().any(|p| {
             p.starts_with(&requested_wcd_prefix)
         })
-        && observed_nokia_ppp_bridge(all_params)
+        && (
+            observed_nokia_ppp_bridge(all_params)
+            || verified_nokia_g240w_bridge(all_params)
+        )
     {
         return Ok(ResolvedWanMode {
             conn_mode: "PPPoE_Bridged".to_string(),
@@ -3761,7 +3783,12 @@ async fn add_wan_config(
             );
         }
 
-        if !is_routed && !observed_nokia_ppp_bridge(&all_params) {
+        if !is_routed
+            && !(
+                observed_nokia_ppp_bridge(&all_params)
+                || verified_nokia_g240w_bridge(&all_params)
+            )
+        {
             return reject(
                 "Working Nokia bridge capability not verified"
             );
@@ -5311,6 +5338,53 @@ mod tests {
         );
     }
 
+
+
+    #[test]
+    fn nokia_bridge_remains_available_after_old_wan_deleted() {
+
+        let mut params = wan_map(&[
+            (
+                "InternetGatewayDevice.DeviceInfo.ModelName",
+                "G-240W-L",
+            ),
+            (
+                "InternetGatewayDevice.DeviceInfo.SoftwareVersion",
+                "3FE46606CGBA08",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.8.WANPPPConnection.1.PossibleConnectionTypes",
+                "Unconfigured,IP_Routed",
+            ),
+        ]);
+
+        assert!(!super::observed_nokia_ppp_bridge(&params));
+        assert!(super::verified_nokia_g240w_bridge(&params));
+
+        let mode = resolve_wan_connection_mode(
+            "PPPoE_Bridged",
+            "WANPPPConnection",
+            9,
+            1,
+            &params
+        ).expect("verified Nokia bridge capability");
+
+        assert_eq!(mode.conn_mode, "PPPoE_Bridged");
+        assert!(!mode.is_routed);
+
+        params.insert(
+            "InternetGatewayDevice.DeviceInfo.SoftwareVersion".into(),
+            "unknown-firmware".into(),
+        );
+
+        assert!(resolve_wan_connection_mode(
+            "PPPoE_Bridged",
+            "WANPPPConnection",
+            9,
+            1,
+            &params
+        ).is_err());
+    }
 
     #[test]
     fn accepts_observed_nokia_ppp_bridge_for_new_container() {
