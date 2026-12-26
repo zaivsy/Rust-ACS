@@ -3851,6 +3851,24 @@ pub(crate) async fn enqueue_wan_config(
         };
 
         // Pilot only: never modify or reuse an existing WAN.
+        // ZAIV_NOKIA_WCD_CAPACITY
+        if new_wcd && dev.software_version == "3FE46606CGBA08" {
+            let root = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+
+            let containers: std::collections::HashSet<u32> =
+                all_params.keys().filter_map(|path| {
+                    let rest = path.strip_prefix(root)?;
+                    let (number, _) = rest.split_once('.')?;
+                    number.parse::<u32>().ok()
+                }).collect();
+
+            if containers.len() >= 8 {
+                return reject(
+                    "Nokia WAN container capacity reached (8). Verify and clean up unused containers before creating a new WAN."
+                );
+            }
+        }
+
         if !new_wcd {
             return reject(
                 "Nokia pilot requires a new WANConnectionDevice"
