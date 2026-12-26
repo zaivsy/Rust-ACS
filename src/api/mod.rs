@@ -3633,19 +3633,117 @@ fn build_wan_vlan_updates(
     out
 }
 
+
+// ZAIVNET: serialize Nokia WAN submissions from both dashboards.
+static NOKIA_WAN_BUSY:
+    std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>
+    > = std::sync::OnceLock::new();
+
+struct NokiaWanGuard(String);
+
+impl NokiaWanGuard {
+    fn acquire(id: &str) -> Option<Self> {
+        let mut busy = NOKIA_WAN_BUSY
+            .get_or_init(|| {
+                std::sync::Mutex::new(
+                    std::collections::HashSet::new()
+                )
+            })
+            .lock().ok()?;
+
+        if !busy.insert(id.to_string()) {
+            return None;
+        }
+
+        Some(Self(id.to_string()))
+    }
+}
+
+impl Drop for NokiaWanGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = NOKIA_WAN_BUSY.get() {
+            if let Ok(mut busy) = lock.lock() {
+                busy.remove(&self.0);
+            }
+        }
+    }
+}
+
 async fn add_wan_config(
     State(st): State<ApiState>,
     Path(id): Path<String>,
     Json(req): Json<AddWanReq>,
 ) -> impl IntoResponse {
-    let Some(dev) = st.db.get_device(&id).ok().flatten() else {
+    enqueue_wan_config(st.db, id, req).await
+}
+
+pub(crate) async fn enqueue_wan_config(
+    db: Db,
+    id: String,
+    req: AddWanReq,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(dev) = db.get_device(&id).ok().flatten() else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "ok": false, "error": "Device tidak ditemukan" })),
         );
     };
-    let all_params = st.db.get_device_params_map(&id).unwrap_or_default();
-    let stored_types = st.db.get_device_param_types(&id).unwrap_or_default();
+
+    let _nokia_guard = if dev.model_name.eq_ignore_ascii_case("G-240W-L") {
+
+        let Some(guard) = NokiaWanGuard::acquire(&id) else {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Another Nokia WAN operation is running"
+                })),
+            );
+        };
+
+        let tasks = match db.list_tasks(Some(&id)) {
+            Ok(tasks) => tasks,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "Unable to verify pending WAN tasks"
+                    })),
+                );
+            }
+        };
+
+        let pending = tasks.iter().any(|task| {
+            matches!(
+                task.task_type.as_str(),
+                "add_object" | "delete_object" | "set_params"
+            ) && !matches!(
+                task.status.as_str(),
+                "done" | "failed" | "cancelled" | "canceled"
+            )
+        });
+
+        if pending {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Device already has pending configuration tasks"
+                })),
+            );
+        }
+
+        Some(guard)
+
+    } else {
+        None
+    };
+
+    let all_params = db.get_device_params_map(&id).unwrap_or_default();
+
+    let stored_types = db.get_device_param_types(&id).unwrap_or_default();
     let wcd = req.wan_conn_dev.unwrap_or(1);
     let slot = req.slot_index.unwrap_or(1);
     let slot_type = if req.slot_type == "WANIPConnection" {
@@ -4047,7 +4145,7 @@ async fn add_wan_config(
             if let Some(after) = after_set_opt {
                 payload["after_set"] = after;
             }
-            match st.db.enqueue_task(&id, "add_object", &payload) {
+            match db.enqueue_task(&id, "add_object", &payload) {
                 Ok(t) => t,
                 Err(e) => return queue_full_response(e),
             }
@@ -4061,7 +4159,7 @@ async fn add_wan_config(
             if let Some(after) = after_set_opt {
                 payload["after_set"] = after;
             }
-            match st.db.enqueue_task(&id, "add_object", &payload) {
+            match db.enqueue_task(&id, "add_object", &payload) {
                 Ok(t) => t,
                 Err(e) => return queue_full_response(e),
             }
@@ -4071,14 +4169,14 @@ async fn add_wan_config(
         if let Some(after) = after_set_opt {
             payload["after_set"] = after;
         }
-        let t = match st.db.enqueue_task(&id, "set_params", &payload) {
+        let t = match db.enqueue_task(&id, "set_params", &payload) {
             Ok(t) => t,
             Err(e) => return queue_full_response(e),
         };
         if !has_after_set {
             // Bila ada after_set (mis. AddObject PortBinding), refresh WAN
             // ditunda sampai rangkaian after_set selesai agar binding sudah ada.
-            let _ = st.db.enqueue_task(
+            let _ = db.enqueue_task(
                 &id,
                 "get_params",
                 &serde_json::json!({ "paths": ["InternetGatewayDevice.WANDevice.1."] }),

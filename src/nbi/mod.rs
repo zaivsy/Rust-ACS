@@ -51,6 +51,10 @@ pub fn nbi_router(state: NbiState) -> Router {
         .route("/devices/", get(nbi_list_devices))
         .route("/devices/{id}", delete(nbi_delete_device))
         .route("/devices/{id}/tasks", post(nbi_create_task))
+        .route(
+            "/devices/{id}/zaiv-wan",
+            post(nbi_add_nokia_wan)
+        )
         .route("/devices/{id}/tags/{tag}", post(nbi_add_tag).delete(nbi_delete_tag))
         .route("/tasks", get(nbi_list_tasks))
         .route("/tasks/{id}", delete(nbi_delete_task))
@@ -1877,6 +1881,153 @@ async fn nbi_delete_tag(
         return StatusCode::OK;
     }
     StatusCode::NOT_FOUND
+}
+
+
+// High-level Nokia WAN request; never accept raw chained RPC payloads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NokiaWanRequest {
+    mode: String,
+    vlan_id: u16,
+    bind_interfaces: String,
+    pppoe_user: Option<String>,
+    pppoe_pass: Option<String>,
+}
+
+async fn nbi_add_nokia_wan(
+    State(st): State<NbiState>,
+    Path(id): Path<String>,
+    Json(req): Json<NokiaWanRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+
+    let reject = |status: StatusCode, message: &str| {
+        (
+            status,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": message
+            })),
+        )
+    };
+
+    let dev = match st.db.get_device(&id) {
+        Ok(Some(dev)) => dev,
+        Ok(None) => {
+            return reject(
+                StatusCode::NOT_FOUND,
+                "Device not found"
+            );
+        }
+        Err(_) => {
+            return reject(
+                StatusCode::BAD_GATEWAY,
+                "Device lookup failed"
+            );
+        }
+    };
+
+    // Integration pilot: only the verified Nokia model/firmware.
+    if !dev.model_name.eq_ignore_ascii_case("G-240W-L")
+        || dev.software_version != "3FE46606CGBA08"
+    {
+        return reject(
+            StatusCode::FORBIDDEN,
+            "Native NBI WAN integration not enabled for this model/firmware"
+        );
+    }
+
+    if req.vlan_id == 0
+        || req.vlan_id == 900
+        || req.vlan_id > 4094
+    {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "Invalid or protected VLAN"
+        );
+    }
+
+    let (conn_mode, service_list) =
+        match req.mode.as_str() {
+
+            "pppoe" => ("IP_Routed", "INTERNET"),
+
+            "bridge" => {
+                if req.pppoe_user.is_some()
+                    || req.pppoe_pass.is_some()
+                {
+                    return reject(
+                        StatusCode::BAD_REQUEST,
+                        "Bridge must not contain PPPoE credentials"
+                    );
+                }
+                ("PPPoE_Bridged", "OTHER")
+            }
+
+            _ => {
+                return reject(
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported WAN mode"
+                );
+            }
+        };
+
+    let params = match st.db.get_device_params_map(&id) {
+        Ok(params) => params,
+        Err(_) => {
+            return reject(
+                StatusCode::BAD_GATEWAY,
+                "WAN inventory unavailable"
+            );
+        }
+    };
+
+    let root =
+        "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+
+    // The ONT determines the real instance via AddObjectResponse.
+    // Choose an unused target number only to request a new WCD.
+    let max_wcd = params.keys()
+        .filter_map(|path| {
+            let remainder = path.strip_prefix(root)?;
+            let (number, _) = remainder.split_once('.')?;
+            number.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0);
+
+    let Some(wcd) = max_wcd.checked_add(1) else {
+        return reject(
+            StatusCode::CONFLICT,
+            "WAN inventory invalid"
+        );
+    };
+
+    let native = crate::api::AddWanReq {
+        slot_type: "WANPPPConnection".to_string(),
+        wan_conn_dev: Some(wcd),
+        slot_index: Some(1),
+        create_new_object: Some(true),
+        conn_mode: conn_mode.to_string(),
+        service_list: service_list.to_string(),
+        vlan_id: Some(req.vlan_id.to_string()),
+        pppoe_user: req.pppoe_user,
+        pppoe_pass: req.pppoe_pass,
+        bind_interfaces: Some(req.bind_interfaces),
+        dhcp_enable: None,
+    };
+
+    let (status, mut response) =
+        crate::api::enqueue_wan_config(st.db, id, native).await;
+
+    if status == StatusCode::OK {
+        response.0["task_status"] =
+            serde_json::json!("queued");
+
+        return (StatusCode::ACCEPTED, response);
+    }
+
+    (status, response)
 }
 
 async fn nbi_list_tasks(State(st): State<NbiState>) -> impl IntoResponse {
