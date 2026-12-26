@@ -1398,6 +1398,8 @@ fn dispatch_next_or_close(state: &CwmpState, sid: &str) -> axum::response::Respo
                     );
                     continue;
                 }
+                // Normalize AddObject collection path.
+                let obj = format!("{}.", obj.trim().trim_end_matches('.'));
                 if let Some(o) = payload.as_object_mut() {
                     o.insert(
                         "object_name".to_string(),
