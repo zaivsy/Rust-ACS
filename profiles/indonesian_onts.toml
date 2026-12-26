@@ -294,15 +294,18 @@ rx_power_paths = [
     "InternetGatewayDevice.WANDevice.1.X_ALU-COM_GponInterfaceConfig.RXPower",
     "InternetGatewayDevice.WANDevice.1.X_NOKIA_GponInterfaceConfig.RXPower",
     "Device.Optical.Interface.1.X_ALU-COM_RxPower",
+    "InternetGatewayDevice.X_ALU_OntOpticalParam.RXPower",
 ]
 tx_power_paths = [
     "InternetGatewayDevice.WANDevice.1.X_ALU_COM_GponInterfaceConfig.TXPower",
     "InternetGatewayDevice.WANDevice.1.X_NOKIA_GponInterfaceConfig.TXPower",
+    "InternetGatewayDevice.X_ALU_OntOpticalParam.TXPower",
 ]
 temperature_paths = [
     "InternetGatewayDevice.WANDevice.1.X_ALU_COM_GponInterfaceConfig.TransceiverTemperature",
     "InternetGatewayDevice.WANDevice.1.X_NOKIA_GponInterfaceConfig.TransceiverTemperature",
     "InternetGatewayDevice.DeviceInfo.TemperatureStatus.TemperatureSensor.1.Value",
+    "InternetGatewayDevice.X_ALU_OntOpticalParam.TransceiverTemperature",
 ]
 pon_mode_paths = [
     "InternetGatewayDevice.WANDevice.1.WANCommonInterfaceConfig.WANAccessType",

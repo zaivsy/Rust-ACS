@@ -249,6 +249,38 @@ impl VendorEngine {
     }
 
     /// Build TR-069 partial subtree paths (trailing '.') so CPE returns all supported vendor params without 9005 Faults
+    // ZAIV_NOKIA_OPTICAL_REFRESH
+    pub fn optical_subtree_for_device(
+        &self,
+        data_model: &str,
+        model: &str,
+        firmware: &str,
+    ) -> Option<&'static str> {
+        if data_model != "TR-181"
+            && model.eq_ignore_ascii_case("G-240W-L")
+            && firmware == "3FE46606CGBA08"
+        {
+            Some("InternetGatewayDevice.X_ALU_OntOpticalParam.")
+        } else {
+            None
+        }
+    }
+
+    pub fn refresh_subtrees_for_device(
+        &self,
+        data_model: &str,
+        model: &str,
+        firmware: &str,
+    ) -> Vec<String> {
+        let mut paths = self.refresh_subtrees_for(data_model);
+        if let Some(path) = self.optical_subtree_for_device(
+            data_model, model, firmware
+        ) {
+            paths.push(path.to_string());
+        }
+        paths
+    }
+
     pub fn refresh_subtrees_for(&self, data_model: &str) -> Vec<String> {
         if data_model == "TR-181" {
             vec![
@@ -788,4 +820,31 @@ pub fn normalize_temperature(raw: &str) -> Option<f64> {
         return None;
     }
     Some((c * 10.0).round() / 10.0)
+}
+
+#[cfg(test)]
+mod zaiv_nokia_optical_tests {
+    use super::VendorEngine;
+
+    #[test]
+    fn optical_refresh_is_limited_to_verified_nokia() {
+        let engine = VendorEngine::load(None, None);
+        let optical = "InternetGatewayDevice.X_ALU_OntOpticalParam.";
+
+        assert!(engine.refresh_subtrees_for_device(
+            "TR-098", "G-240W-L", "3FE46606CGBA08"
+        ).iter().any(|p| p == optical));
+
+        assert!(!engine.refresh_subtrees_for_device(
+            "TR-098", "F679L", "3FE46606CGBA08"
+        ).iter().any(|p| p == optical));
+
+        assert!(!engine.refresh_subtrees_for_device(
+            "TR-098", "G-240W-L", "unknown"
+        ).iter().any(|p| p == optical));
+
+        assert!(!engine.refresh_subtrees_for_device(
+            "TR-181", "G-240W-L", "3FE46606CGBA08"
+        ).iter().any(|p| p == optical));
+    }
 }

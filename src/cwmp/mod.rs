@@ -2304,7 +2304,11 @@ async fn cwmp_handler_inner(
                     || record.rx_power.is_none()
                     || inf.events.iter().any(|ev| ev.contains("0 BOOTSTRAP") || ev.contains("1 BOOT"));
                 let subtrees = if full_refresh {
-                    state.vendor.refresh_subtrees_for(&data_model)
+                    state.vendor.refresh_subtrees_for_device(
+                        &data_model,
+                        &record.model_name,
+                        &record.software_version,
+                    )
                 } else {
                     let mods_csv = settings
                         .get("auto_refresh_modules")
@@ -2324,7 +2328,17 @@ async fn cwmp_handler_inner(
                         if mods.contains(&"hosts") { list.push("Device.Hosts.".into()); }
                         if mods.contains(&"device_info") { list.push("Device.DeviceInfo.".into()); }
                     } else {
-                        if mods.contains(&"wan") { list.push("InternetGatewayDevice.WANDevice.1.".into()); }
+                        if mods.contains(&"wan") {
+                            list.push("InternetGatewayDevice.WANDevice.1.".into());
+
+                            if let Some(path) = state.vendor.optical_subtree_for_device(
+                                &data_model,
+                                &record.model_name,
+                                &record.software_version,
+                            ) {
+                                list.push(path.to_string());
+                            }
+                        }
                         if mods.contains(&"wlan") { list.push("InternetGatewayDevice.LANDevice.1.WLANConfiguration.".into()); }
                         if mods.contains(&"lan") {
                             list.push("InternetGatewayDevice.LANDevice.1.LANHostConfigManagement.".into());

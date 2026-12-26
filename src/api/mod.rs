@@ -1829,7 +1829,9 @@ async fn refresh_device(
     // would stay frozen indefinitely.
     cwmp::clear_wlan_unsupported_subtrees(&st.db, &id);
     let unsupported = cwmp::get_unsupported_subtrees(&st.db, &id);
-    for subtree in st.vendor.refresh_subtrees_for(&dev.data_model) {
+    for subtree in st.vendor.refresh_subtrees_for_device(
+        &dev.data_model, &dev.model_name, &dev.software_version
+    ) {
         if unsupported.contains(&subtree) {
             continue;
         }

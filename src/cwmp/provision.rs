@@ -692,7 +692,9 @@ fn handle_native_provision(
 
 fn add_refresh_subtrees(ctx: &EngineCtx, plan: &mut ActionPlan) {
     let unsupported = get_unsupported_subtrees(ctx.db, ctx.device_id);
-    for subtree in ctx.state.vendor.refresh_subtrees_for(ctx.data_model) {
+    for subtree in ctx.state.vendor.refresh_subtrees_for_device(
+        ctx.data_model, &ctx.record.model_name, &ctx.record.software_version
+    ) {
         if !unsupported.contains(&subtree) {
             plan.add_refresh(ctx, &subtree);
         }
