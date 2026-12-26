@@ -46,7 +46,42 @@ export function collectWanSlots(params) {
     wanMap[base].leaves[match[3]] = param.value;
   });
 
-  return Object.values(wanMap).sort((a, b) => a.base.localeCompare(b.base));
+
+  // ZAIVNET: Nokia stores VLAN at WANConnectionDevice level.
+  const parentVlans = new Map();
+
+  params.forEach(param => {
+    const match = (param.path || '').match(
+      /^(InternetGatewayDevice\.WANDevice\.\d+\.WANConnectionDevice\.\d+)\.X_CT-COM_WANGponLinkConfig\.VLANIDMark$/
+    );
+
+    if (match && param.value != null) {
+      parentVlans.set(match[1], {
+        path: param.path,
+        key: 'VLANIDMark',
+        value: param.value,
+      });
+    }
+  });
+
+  Object.values(wanMap).forEach(wan => {
+    const nokia =
+      Object.hasOwn(wan.leaves, 'X_D0542D_ServiceList') ||
+      Object.hasOwn(wan.leaves, 'X_ALU-COM_LanInterface');
+
+    if (!nokia) return;
+
+    const parent = wan.base.replace(
+      /\.(WANPPPConnection|WANIPConnection)\.\d+$/, ''
+    );
+
+    wan.parentVlan = parentVlans.get(parent) || null;
+  });
+
+  return Object.values(wanMap).sort(
+    (a, b) => a.base.localeCompare(b.base)
+  );
+
 }
 
 function isEnabled(value) {
@@ -88,13 +123,15 @@ export function getPrimaryVlan(wans) {
   const primaryWan = getPrimaryWan(wans);
   if (!primaryWan) return { value: '', path: '', key: '', wan: null };
 
-  const [key, rawValue] = pickLeaf(primaryWan, WAN_VLAN_KEYS);
+  const [key, rawValue] = primaryWan.parentVlan
+    ? [primaryWan.parentVlan.key, primaryWan.parentVlan.value]
+    : pickLeaf(primaryWan, WAN_VLAN_KEYS);
   const value = rawValue === undefined || rawValue === null ? '' : String(rawValue).trim();
   const valid = value && value !== '-1' ? value : '';
   return {
     value: valid,
     key,
-    path: valid ? `${primaryWan.base}.${key}` : '',
+    path: valid && !primaryWan.parentVlan ? `${primaryWan.base}.${key}` : '',
     wan: primaryWan,
   };
 }

@@ -176,7 +176,7 @@ export function renderWanTab({ device, params, editCell, editButton, tasks = [] 
     .join('');
 
   const wanService = (wan) => {
-    for (const key of ['X_CMCC_ServiceList', 'X_ZTE-COM_ServiceList', 'X_HW_SERVICELIST', 'X_FH_ServiceList', 'X_CT-COM_ServiceList', 'X_TDTC_ServiceList', 'Name']) {
+    for (const key of ['X_D0542D_ServiceList', 'X_CMCC_ServiceList', 'X_ZTE-COM_ServiceList', 'X_HW_SERVICELIST', 'X_FH_ServiceList', 'X_CT-COM_ServiceList', 'X_TDTC_ServiceList', 'Name']) {
       if (wan.leaves[key]) return String(wan.leaves[key]);
     }
     const dynamicKey = Object.keys(wan.leaves).find((key) => /servicelist$/i.test(key));
@@ -211,7 +211,7 @@ export function renderWanTab({ device, params, editCell, editButton, tasks = [] 
 
   const rows = wans.map((wan) => {
     let [svcKey, svcValue] = pickLeaf(wan, [
-      'X_CMCC_ServiceList', 'X_ZTE-COM_ServiceList', 'X_HW_SERVICELIST',
+      'X_D0542D_ServiceList', 'X_CMCC_ServiceList', 'X_ZTE-COM_ServiceList', 'X_HW_SERVICELIST',
       'X_FH_ServiceList', 'X_CT-COM_ServiceList', 'X_TDTC_ServiceList', 'Name',
     ]);
     if (wan.leaves[svcKey] === undefined) {
@@ -231,10 +231,23 @@ export function renderWanTab({ device, params, editCell, editButton, tasks = [] 
       'X_HW_DHCPEnable', 'X_FH_DHCPEnable',
     ]);
     const [bindKey, bindValue] = pickLeaf(wan, [
-      'X_CMCC_LanInterface', 'X_ZTE-COM_LanInterface', 'X_HW_LanInterface',
+      'X_ALU-COM_LanInterface', 'X_CMCC_LanInterface', 'X_ZTE-COM_LanInterface', 'X_HW_LanInterface',
       'X_FH_LanInterface', 'X_CT-COM_LanInterface', 'X_TDTC_LanInterfaceBind',
       'X_TDTC_LanInterface',
     ]);
+    const nokiaBinding = Object.hasOwn(
+      wan.leaves, 'X_ALU-COM_LanInterface'
+    );
+
+    const nokiaBindingLabel = nokiaBinding
+      ? String(wan.leaves['X_ALU-COM_LanInterface'] ?? '')
+          .split(',')
+          .map(value => value.trim())
+          .filter(Boolean)
+          .map(value => interfaceLabels.get(value) || value)
+          .join(', ')
+      : '';
+
     const hwBindSummary = bindValue ? '' : huaweiBindSummary(wan);
     const zteBindEntries = bindValue ? [] : (ztePortBindings.get(wan.base) || []);
 
@@ -263,14 +276,14 @@ export function renderWanTab({ device, params, editCell, editButton, tasks = [] 
         </td>
         <td>${editCell(wan.base + '.Enable', wan.leaves.Enable)}</td>
         <td>${editCell(wan.base + '.ConnectionType', wan.leaves.ConnectionType)}</td>
-        <td>${editCell(wan.base + '.' + svcKey, svcValue)}</td>
-        <td>${editCell(wan.base + '.' + vlanKey, vlanValue)}</td>
+        <td>${svcKey === 'X_D0542D_ServiceList' ? esc(svcValue || '-') : editCell(wan.base + '.' + svcKey, svcValue)}</td>
+        <td>${wan.parentVlan ? esc(String(wan.parentVlan.value)) : editCell(wan.base + '.' + vlanKey, vlanValue)}</td>
         <td>${dhcpValue !== '' ? editCell(wan.base + '.' + dhcpKey, dhcpValue) : '-'}</td>
         <td>${isPpp ? editCell(wan.base + '.Username', wan.leaves.Username) : '-'}</td>
         <td>${isPpp ? editCell(wan.base + '.Password', wan.leaves.Password ? '••••••' : '') : '-'}</td>
         <td class="mono">${esc(wan.leaves.ExternalIPAddress || '-')}</td>
         <td class="mono">${esc(wan.leaves.MACAddress || '-')}</td>
-        <td>${bindValue
+        <td>${nokiaBinding ? esc(nokiaBindingLabel || '-') : bindValue
           ? editCell(wan.base + '.' + bindKey, bindValue)
           : (hwBindSummary
             ? `<span class="mono">${esc(hwBindSummary)}</span>`

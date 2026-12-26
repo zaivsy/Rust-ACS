@@ -302,6 +302,7 @@ tx_power_paths = [
 temperature_paths = [
     "InternetGatewayDevice.WANDevice.1.X_ALU_COM_GponInterfaceConfig.TransceiverTemperature",
     "InternetGatewayDevice.WANDevice.1.X_NOKIA_GponInterfaceConfig.TransceiverTemperature",
+    "InternetGatewayDevice.DeviceInfo.TemperatureStatus.TemperatureSensor.1.Value",
 ]
 pon_mode_paths = [
     "InternetGatewayDevice.WANDevice.1.WANCommonInterfaceConfig.WANAccessType",
