@@ -32,6 +32,38 @@ function collectWanModes(params) {
         }
       });
   });
+
+  // Include an already functioning Nokia bridge even if the
+  // firmware omitted it from PossibleConnectionTypes.
+  const values = new Map(
+    params.map(p => [p.path, p.value])
+  );
+
+  const nokiaBridgeObserved = params.some(p => {
+    if (!/^InternetGatewayDevice\.WANDevice\.1\.WANConnectionDevice\.\d+\.WANPPPConnection\.\d+\.ConnectionType$/.test(p.path)) {
+      return false;
+    }
+
+    const base = p.path.replace(/\.ConnectionType$/, '');
+
+    return String(p.value).toUpperCase() === 'PPPOE_BRIDGED'
+      && String(values.get(base + '.ConnectionStatus'))
+          .toUpperCase() === 'CONNECTED'
+      && String(values.get(base + '.X_D0542D_ServiceList'))
+          .toUpperCase() === 'OTHER'
+      && values.has(base + '.X_ALU-COM_LanInterface');
+  });
+
+  if (
+    nokiaBridgeObserved
+    && modes.WANPPPConnection.length
+    && !modes.WANPPPConnection.some(
+      mode => mode.toLowerCase() === 'pppoe_bridged'
+    )
+  ) {
+    modes.WANPPPConnection.push('PPPoE_Bridged');
+  }
+
   const result = {};
   Object.keys(DEFAULT_WAN_MODES).forEach((slotType) => {
     result[slotType] = modes[slotType].length ? modes[slotType] : [...DEFAULT_WAN_MODES[slotType]];

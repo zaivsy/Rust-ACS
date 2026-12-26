@@ -2944,6 +2944,50 @@ fn advertised_connection_types(
     })
 }
 
+
+// Trust a Nokia PPP bridge that is already working on this device.
+fn observed_nokia_ppp_bridge(
+    all_params: &HashMap<String, String>
+) -> bool {
+    all_params.iter().any(|(path, value)| {
+
+        let Some(base) = path.strip_suffix(".ConnectionType") else {
+            return false;
+        };
+
+        let Some(rest) = base.strip_prefix(
+            "InternetGatewayDevice.WANDevice.1.WANConnectionDevice."
+        ) else {
+            return false;
+        };
+
+        let Some((wcd, tail)) = rest.split_once('.') else {
+            return false;
+        };
+
+        let Some(slot) = tail.strip_prefix("WANPPPConnection.") else {
+            return false;
+        };
+
+        if wcd.parse::<u32>().ok().filter(|n| *n > 0).is_none()
+            || slot.parse::<u32>().ok().filter(|n| *n > 0).is_none()
+        {
+            return false;
+        }
+
+        value.eq_ignore_ascii_case("PPPoE_Bridged")
+            && all_params.get(
+                &format!("{}.X_D0542D_ServiceList", base)
+            ).is_some_and(|v| v.eq_ignore_ascii_case("OTHER"))
+            && all_params.contains_key(
+                &format!("{}.X_ALU-COM_LanInterface", base)
+            )
+            && all_params.get(
+                &format!("{}.ConnectionStatus", base)
+            ).is_some_and(|v| v.eq_ignore_ascii_case("Connected"))
+    })
+}
+
 fn resolve_wan_connection_mode(
     raw_mode: &str,
     slot_type: &str,
@@ -2964,7 +3008,32 @@ fn resolve_wan_connection_mode(
         ));
     }
 
-    let advertised = advertised_connection_types(all_params, wcd, slot_type, slot);
+
+    let advertised = advertised_connection_types(
+        all_params, wcd, slot_type, slot
+    );
+
+    // ZAIVNET: Nokia firmware may omit a working bridge mode
+    // from PossibleConnectionTypes. Only allow this fallback
+    // for a new WCD with an observed, connected Nokia bridge.
+    let requested_wcd_prefix = format!(
+        "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.{}.",
+        wcd
+    );
+
+    if slot_type == "WANPPPConnection"
+        && raw.eq_ignore_ascii_case("PPPoE_Bridged")
+        && !all_params.keys().any(|p| {
+            p.starts_with(&requested_wcd_prefix)
+        })
+        && observed_nokia_ppp_bridge(all_params)
+    {
+        return Ok(ResolvedWanMode {
+            conn_mode: "PPPoE_Bridged".to_string(),
+            is_routed: false,
+        });
+    }
+
     let find_advertised = |candidate: &str| -> Option<String> {
         advertised
             .iter()
@@ -3668,29 +3737,49 @@ async fn add_wan_config(
             );
         }
 
-        if slot_type != "WANPPPConnection"
-            || !is_routed
-            || conn_mode != "IP_Routed"
-        {
+
+        let valid_mode = slot_type == "WANPPPConnection"
+            && (
+                (is_routed && conn_mode == "IP_Routed")
+                || (!is_routed && conn_mode == "PPPoE_Bridged")
+            );
+
+        if !valid_mode {
             return reject(
-                "Nokia pilot currently supports routed PPPoE only"
+                "Nokia supports IP_Routed or PPPoE_Bridged on WANPPPConnection"
             );
         }
+
+        let expected_service =
+            if is_routed { "INTERNET" } else { "OTHER" };
 
         if !req.service_list.trim()
-            .eq_ignore_ascii_case("INTERNET")
+            .eq_ignore_ascii_case(expected_service)
         {
             return reject(
-                "Nokia PPPoE pilot requires INTERNET service"
+                "Nokia requires INTERNET for routed or OTHER for bridge"
             );
         }
 
-        if req.pppoe_user.as_deref()
-            .unwrap_or("").trim().is_empty()
+        if !is_routed && !observed_nokia_ppp_bridge(&all_params) {
+            return reject(
+                "Working Nokia bridge capability not verified"
+            );
+        }
+
+        if is_routed && (
+            req.pppoe_user.as_deref()
+                .unwrap_or("").trim().is_empty()
             || req.pppoe_pass.as_deref()
                 .unwrap_or("").is_empty()
-        {
+        ) {
             return reject("PPPoE credentials are required");
+        }
+
+        if !is_routed && req.dhcp_enable.is_some() {
+            return reject(
+                "Use default DHCP setting for Nokia bridge"
+            );
         }
 
         if svc_param != "X_D0542D_ServiceList"
@@ -3810,9 +3899,22 @@ async fn add_wan_config(
 
     if is_routed {
         push_s(format!("{}.NATEnabled", base), "true", "xsd:boolean");
+    } else if nokia_g240w {
+        push_s(format!("{}.NATEnabled", base), "false", "xsd:boolean");
     }
 
-    let service_list = normalize_service_list_for_device(&req.service_list, &all_params);
+
+    let service_list = if nokia_g240w
+        && !is_routed
+        && req.service_list.trim().eq_ignore_ascii_case("OTHER")
+    {
+        "OTHER".to_string()
+    } else {
+        normalize_service_list_for_device(
+            &req.service_list, &all_params
+        )
+    };
+
     if !service_list.is_empty() {
         push_s(format!("{}.{}", base, svc_param), &service_list, "xsd:string");
     }
@@ -5207,6 +5309,69 @@ mod tests {
             normalize_service_list_for_device("INTERNET_TR069_VOIP", &f670_params),
             "INTERNET_TR069_VoIP"
         );
+    }
+
+
+    #[test]
+    fn accepts_observed_nokia_ppp_bridge_for_new_container() {
+        let params = wan_map(&[
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.PossibleConnectionTypes",
+                "IP_Routed",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.ConnectionType",
+                "PPPoE_Bridged",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.ConnectionStatus",
+                "Connected",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.X_D0542D_ServiceList",
+                "OTHER",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.X_ALU-COM_LanInterface",
+                "InternetGatewayDevice.LANDevice.1.WLANConfiguration.2",
+            ),
+        ]);
+
+        assert!(super::observed_nokia_ppp_bridge(&params));
+
+        let mode = resolve_wan_connection_mode(
+            "PPPoE_Bridged",
+            "WANPPPConnection",
+            9,
+            1,
+            &params
+        ).expect("observed Nokia bridge should be supported");
+
+        assert_eq!(mode.conn_mode, "PPPoE_Bridged");
+        assert!(!mode.is_routed);
+
+        // Do not apply the new-container fallback to an existing WCD.
+        assert!(resolve_wan_connection_mode(
+            "PPPoE_Bridged",
+            "WANPPPConnection",
+            1,
+            1,
+            &params
+        ).is_err());
+
+        let mut no_proof = params.clone();
+
+        no_proof.remove(
+            "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.X_D0542D_ServiceList"
+        );
+
+        assert!(resolve_wan_connection_mode(
+            "PPPoE_Bridged",
+            "WANPPPConnection",
+            9,
+            1,
+            &no_proof
+        ).is_err());
     }
 
     #[test]
