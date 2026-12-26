@@ -2828,6 +2828,7 @@ const WAN_SERVICE_LEAF_CANDIDATES: &[&str] = &[
     "X_FH_ServiceList",
     "X_CMCC_ServiceList",
     "X_CU_ServiceList",
+    "X_D0542D_ServiceList",
     "X_ALU_COM_ServiceList",
     "X_NOKIA_ServiceList",
 ];
@@ -2840,6 +2841,7 @@ const WAN_BIND_LEAF_CANDIDATES: &[&str] = &[
     "X_HW_LanInterface",
     "X_FH_LanInterface",
     "X_CMCC_LanInterface",
+    "X_ALU-COM_LanInterface",
     "X_ALU_COM_LanInterface",
     "X_NOKIA_LanInterface",
     "X_CU_LanInterface",
@@ -3600,6 +3602,11 @@ async fn add_wan_config(
     let base = format!("{}.{}.{}", wcd_base, slot_type, slot_token);
 
     let prof_id = dev.vendor_profile.as_str();
+
+    // ZAIVNET: validated Nokia G-240W-L WAN pilot.
+    let nokia_g240w =
+        dev.model_name.eq_ignore_ascii_case("G-240W-L");
+
     let mut updates = Vec::new();
     let mut push_s = |name: String, val: &str, t: &str| {
         updates.push(serde_json::json!({ "name": name, "value": val, "type": t }));
@@ -3642,6 +3649,143 @@ async fn add_wan_config(
     let slot_vlan_leaf = detect_wan_leaf(&all_params, WAN_VLAN_LEAF_CANDIDATES);
     let slot_vlan_enable = detect_wan_leaf(&all_params, WAN_VLAN_ENABLE_LEAF_CANDIDATES);
     let new_wcd = create_new && !wcd_exists;
+
+    if nokia_g240w {
+        let reject = |message: &str| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": message
+                })),
+            )
+        };
+
+        // Pilot only: never modify or reuse an existing WAN.
+        if !new_wcd {
+            return reject(
+                "Nokia pilot requires a new WANConnectionDevice"
+            );
+        }
+
+        if slot_type != "WANPPPConnection"
+            || !is_routed
+            || conn_mode != "IP_Routed"
+        {
+            return reject(
+                "Nokia pilot currently supports routed PPPoE only"
+            );
+        }
+
+        if !req.service_list.trim()
+            .eq_ignore_ascii_case("INTERNET")
+        {
+            return reject(
+                "Nokia PPPoE pilot requires INTERNET service"
+            );
+        }
+
+        if req.pppoe_user.as_deref()
+            .unwrap_or("").trim().is_empty()
+            || req.pppoe_pass.as_deref()
+                .unwrap_or("").is_empty()
+        {
+            return reject("PPPoE credentials are required");
+        }
+
+        if svc_param != "X_D0542D_ServiceList"
+            || bind_param != "X_ALU-COM_LanInterface"
+            || link_cfg.as_deref()
+                != Some("X_CT-COM_WANGponLinkConfig")
+            || wcd_vlan_leaf.is_some()
+            || use_huawei_bind
+            || use_zte_port_binding
+        {
+            return reject(
+                "Nokia WAN parameter mapping is incomplete or ambiguous"
+            );
+        }
+
+        let Some(vlan) = requested_vlan else {
+            return reject("VLAN ID is required");
+        };
+
+        if vlan == 0 || vlan == 900 || vlan > 4094 {
+            return reject("Invalid or protected Nokia VLAN");
+        }
+
+        for (path, value) in &all_params {
+            if path.starts_with(
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice."
+            )
+                && path.ends_with(
+                    ".X_CT-COM_WANGponLinkConfig.VLANIDMark"
+                )
+                && value.trim().parse::<u16>().ok() == Some(vlan)
+            {
+                return reject(
+                    "VLAN already exists in another WAN container"
+                );
+            }
+        }
+
+        let binding = req.bind_interfaces
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+
+        if binding.is_empty() {
+            return reject(
+                "Select at least one LAN or SSID interface"
+            );
+        }
+
+        let mut selected =
+            std::collections::HashSet::new();
+
+        for path in binding.split(',').map(str::trim) {
+
+            let lan = path.strip_prefix(
+                "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig."
+            ).and_then(|n| n.parse::<u32>().ok());
+
+            let wlan = path.strip_prefix(
+                "InternetGatewayDevice.LANDevice.1.WLANConfiguration."
+            ).and_then(|n| n.parse::<u32>().ok());
+
+            let valid = lan.is_some_and(|n| (1..=4).contains(&n))
+                || wlan.is_some_and(|n| (1..=8).contains(&n));
+
+            if !valid || !selected.insert(path) {
+                return reject(
+                    "Invalid or duplicate interface binding"
+                );
+            }
+
+            let prefix = format!("{}.", path);
+
+            if !all_params.keys().any(|k| {
+                k.starts_with(&prefix)
+            }) {
+                return reject(
+                    "Selected interface does not exist in device cache"
+                );
+            }
+
+            if all_params.iter().any(|(k, v)| {
+                k.starts_with(
+                    "InternetGatewayDevice.WANDevice.1.WANConnectionDevice."
+                )
+                    && k.ends_with(".X_ALU-COM_LanInterface")
+                    && v.split(',').any(|used| used.trim() == path)
+            }) {
+                return reject(
+                    "Selected interface is already bound to another WAN"
+                );
+            }
+        }
+    }
+
     for item in build_wan_vlan_updates(
         &base,
         &wcd_base,
@@ -3739,7 +3883,23 @@ async fn add_wan_config(
         }
     }
 
-    let updates = normalize_wan_generated_updates(updates, &all_params, &stored_types);
+    let mut updates =
+        normalize_wan_generated_updates(
+            updates, &all_params, &stored_types
+        );
+
+    if nokia_g240w {
+        let suffix = ".X_CT-COM_WANGponLinkConfig.Enable";
+
+        if !all_params.keys().any(|k| k.ends_with(suffix)) {
+            updates.retain(|item| {
+                !item["name"].as_str()
+                    .unwrap_or("")
+                    .ends_with(suffix)
+            });
+        }
+    }
+
     let after_set_opt = if after_set.is_empty() {
         None
     } else {
@@ -5046,6 +5206,46 @@ mod tests {
         assert_eq!(
             normalize_service_list_for_device("INTERNET_TR069_VOIP", &f670_params),
             "INTERNET_TR069_VoIP"
+        );
+    }
+
+    #[test]
+    fn resolves_nokia_g240w_wan_mapping() {
+
+        let params = wan_map(&[
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.X_D0542D_ServiceList",
+                "OTHER",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.X_ALU-COM_LanInterface",
+                "InternetGatewayDevice.LANDevice.1.WLANConfiguration.2",
+            ),
+            (
+                "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.X_CT-COM_WANGponLinkConfig.VLANIDMark",
+                "931",
+            ),
+        ]);
+
+        assert_eq!(
+            detect_wan_leaf(
+                &params,
+                super::WAN_SERVICE_LEAF_CANDIDATES
+            ).as_deref(),
+            Some("X_D0542D_ServiceList")
+        );
+
+        assert_eq!(
+            detect_wan_leaf(
+                &params,
+                WAN_BIND_LEAF_CANDIDATES
+            ).as_deref(),
+            Some("X_ALU-COM_LanInterface")
+        );
+
+        assert_eq!(
+            detect_wcd_link_config(&params, 8).as_deref(),
+            Some("X_CT-COM_WANGponLinkConfig")
         );
     }
 
