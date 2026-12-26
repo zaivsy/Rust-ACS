@@ -4738,33 +4738,196 @@ async fn acs_delete_file(State(st): State<ApiState>, Path(id): Path<String>) -> 
     Json(serde_json::json!({ "ok": true }))
 }
 
+
+// ZAIVNET: content-based frontend asset versioning.
+fn frontend_asset_version() -> &'static str {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::OnceLock;
+
+    static VERSION: OnceLock<String> = OnceLock::new();
+
+    VERSION.get_or_init(|| {
+        let mut hasher = DefaultHasher::new();
+
+        let mut files: Vec<_> = WebAssets::iter()
+            .filter(|p| p.starts_with("js/"))
+            .collect();
+
+        files.sort_unstable();
+
+        for path in files {
+            path.hash(&mut hasher);
+
+            if let Some(content) = WebAssets::get(path.as_ref()) {
+                content.data.as_ref().hash(&mut hasher);
+            }
+        }
+
+        format!("{:016x}", hasher.finish())
+    }).as_str()
+}
+
+fn versioned_frontend_html(html: &str) -> String {
+    html.replace(
+        "src=\"/js/app.js\"",
+        &format!(
+            "src=\"/_assets/{}/js/app.js\"",
+            frontend_asset_version()
+        )
+    )
+}
+
 async fn serve_static(Path(path): Path<String>) -> impl IntoResponse {
     let clean = path.trim_start_matches('/');
+
+    // Versioned assets must never fall back to the SPA shell.
+    if clean.starts_with("_assets/") {
+        return serve_asset(clean);
+    }
+
     if clean.is_empty() {
         return serve_asset("index.html");
     }
+
     if WebAssets::get(clean).is_none()
         && !clean.starts_with("api/")
         && (!clean.contains('.') || clean.starts_with("devices/"))
     {
-        // SPA fallback: direct URL visits like /devices or /devices/<id> serve the app shell.
         return serve_asset("index.html");
     }
+
     serve_asset(clean)
 }
 
 fn serve_asset(path: &str) -> impl IntoResponse {
+    let mut versioned = false;
+
+    let path = if let Some(rest) = path.strip_prefix("_assets/") {
+        match rest.split_once('/') {
+            Some((version, asset))
+                if version == frontend_asset_version()
+                    && asset.starts_with("js/") =>
+            {
+                versioned = true;
+                asset
+            }
+            _ => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    "404 Not Found",
+                ).into_response();
+            }
+        }
+    } else {
+        path
+    };
+
     match WebAssets::get(path) {
         Some(content) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let mime = mime_guess::from_path(path)
+                .first_or_octet_stream();
+
+            let cache_control = if path == "index.html" {
+                "no-store, max-age=0"
+            } else if versioned {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache, must-revalidate"
+            };
+
+            let body = if path == "index.html" {
+                versioned_frontend_html(
+                    &String::from_utf8_lossy(content.data.as_ref())
+                ).into_bytes()
+            } else {
+                content.data.into_owned()
+            };
+
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime.as_ref().to_string())],
-                content.data.into_owned(),
-            )
-                .into_response()
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                ],
+                body,
+            ).into_response()
         }
-        None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
+
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "404 Not Found",
+        ).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod frontend_cache_tests {
+    use super::*;
+
+    #[test]
+    fn frontend_entry_is_versioned() {
+        let asset = WebAssets::get("index.html").unwrap();
+        let html = versioned_frontend_html(
+            &String::from_utf8_lossy(asset.data.as_ref())
+        );
+
+        let expected = format!(
+            "/_assets/{}/js/app.js",
+            frontend_asset_version()
+        );
+
+        assert!(html.contains(&expected));
+        assert!(!html.contains("src=\"/js/app.js\""));
+    }
+
+    #[test]
+    fn versioned_modules_are_served() {
+        for path in [
+            "js/app.js",
+            "js/pages/device/derive.js",
+            "js/pages/device/tabs/wan.js",
+        ] {
+            let url = format!(
+                "_assets/{}/{}",
+                frontend_asset_version(),
+                path
+            );
+
+            let response = serve_asset(&url).into_response();
+
+            assert_eq!(response.status(), StatusCode::OK);
+
+            assert_eq!(
+                response.headers()
+                    .get(header::CACHE_CONTROL)
+                    .unwrap().to_str().unwrap(),
+                "public, max-age=31536000, immutable"
+            );
+        }
+    }
+
+    #[test]
+    fn html_is_not_cached() {
+        let response = serve_asset("index.html").into_response();
+
+        assert_eq!(
+            response.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap().to_str().unwrap(),
+            "no-store, max-age=0"
+        );
+    }
+
+    #[test]
+    fn stale_asset_version_is_rejected() {
+        let response = serve_asset(
+            "_assets/invalid-version/js/app.js"
+        ).into_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
 
